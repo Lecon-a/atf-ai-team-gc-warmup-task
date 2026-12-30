@@ -2,6 +2,16 @@ node_modules/
 .next/
 out/
 build/
+.vercel/
+.vite/
+.pytest_cache/
+.venv/
+.coverage
+coverage/
+htmlcov/
+playwright-report/
+test-results/
+blob-report/
 .env
 .env.*
 !.env.example

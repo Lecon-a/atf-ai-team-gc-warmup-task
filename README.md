@@ -44,7 +44,7 @@ Edit `backend/.env` and set `MONGODB_URI` and a unique `SESSION_SECRET` of at le
 python app.py
 ```
 
-Flask runs at `http://localhost:5000`. Health check: `http://localhost:5000/api/health`.
+Flask runs at `http://localhost:5001`. Health check: `http://localhost:5001/api/health`.
 MongoDB Atlas must allow the machine's current public IP and outbound TLS connections to port `27017`.
 
 ### 2. Start Next.js frontend
@@ -57,7 +57,7 @@ npm install
 npm run dev
 ```
 
-Set `NEXT_PUBLIC_API_URL=http://localhost:5000` in `.env.local`, then open `http://localhost:3000`.
+Set `NEXT_PUBLIC_API_URL=http://localhost:5001` in `.env.local`, then open `http://localhost:3000`.
 
 ## API endpoints
 | Method | Endpoint | Purpose |
@@ -65,14 +65,39 @@ Set `NEXT_PUBLIC_API_URL=http://localhost:5000` in `.env.local`, then open `http
 | POST | `/api/auth/signup` | Register and sign in |
 | POST | `/api/auth/login` | Sign in |
 | POST | `/api/auth/logout` | Sign out |
+| GET | `/api/auth/providers` | List configured OAuth providers |
+| GET | `/api/auth/oauth/<provider>` | Begin Google or GitHub sign-in |
+| POST | `/api/auth/forgot-password` | Request a one-time password reset link |
+| POST | `/api/auth/reset-password` | Set a new password with a reset token |
 | GET, POST | `/api/lists` | List and create lists |
 | PATCH, DELETE | `/api/lists/<list_id>` | Rename and delete a list |
+| GET | `/api/lists/<list_id>/members` | View members and unexpired invitations (owner only) |
+| POST | `/api/lists/<list_id>/invitations` | Create an email-bound, expiring editor/viewer invitation (owner only) |
+| PATCH, DELETE | `/api/lists/<list_id>/members/<user_id>` | Change a member's role or remove access (owner only) |
+| DELETE | `/api/lists/<list_id>/invitations/<invitation_id>` | Cancel a pending invitation (owner only) |
+| GET | `/api/invitations/<token>` | Preview an invitation |
+| POST | `/api/invitations/accept` | Accept an invitation while signed in to its invited email |
 | GET, POST | `/api/lists/<list_id>/items` | List and create tasks |
-| PATCH, DELETE | `/api/lists/<list_id>/items/<item_id>` | Update and delete a task |
+| PATCH, DELETE | `/api/lists/<list_id>/items/<item_id>` | Update task text, completion, due date, or delete |
+| PUT | `/api/lists/<list_id>/items/order` | Save the complete task order |
+| DELETE | `/api/lists/<list_id>/items/completed` | Clear completed tasks |
+
+Task due dates use the `YYYY-MM-DD` format and can be cleared with `null`. Tasks can be
+reordered by dragging or with the task's accessible move-up/move-down controls; order is
+stored by the API and survives refreshes. The task workspace also supports case-insensitive
+search, overdue filtering, due-date/alphabetical sorting, and confirmation before clearing
+completed tasks.
+The current list dashboard reports remaining, completed, and overdue task counts with a
+completion progress bar. A light/dark theme preference is stored locally in the browser.
+List owners can create expiring invitations for editors or read-only viewers, change roles,
+and revoke membership. Invitation tokens are stored as hashes and are bound to the invited
+email address. Copy and share the generated link with that person; they must sign in or
+register using the invited address before accepting it.
 
 ## Validation
 
-Run backend unit tests with `cd backend && .venv/bin/python -m unittest discover -s tests -v`.
+Run backend tests with `cd backend && .venv/bin/python -m pytest`.
+Run frontend unit tests with `npm test`, then install the Playwright browser with `npx playwright install chromium` and run `npm run test:e2e`.
 Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build`.
 
 ## Deployment
@@ -83,12 +108,24 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 3. Build command: `pip install -r requirements.txt`.
 4. Start command: `gunicorn app:app`.
 5. Configure `MONGODB_URI`, `SESSION_SECRET`, and `FRONTEND_ORIGINS` (the exact deployed frontend origin, e.g. `https://your-app.vercel.app`). Set `APP_ENV=production`.
-6. Set `COOKIE_SECURE=true` and `SESSION_COOKIE_SAMESITE=None` for the separate Vercel/Render origins.
+6. Set `BACKEND_BASE_URL` to the public Render origin, `COOKIE_SECURE=true`, and `SESSION_COOKIE_SAMESITE=None` for the separate Vercel/Render origins.
+7. To enable password recovery, configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and `SMTP_USE_TLS`; add `SMTP_USERNAME` and `SMTP_PASSWORD` when the mail server requires authentication.
+8. To enable OAuth, configure the provider client ID and secret pairs. Register `https://your-api.onrender.com/api/auth/oauth/google/callback` with Google and `https://your-api.onrender.com/api/auth/oauth/github/callback` with GitHub.
 
 ### Frontend on Vercel
 1. Import the repository into Vercel.
 2. Set `NEXT_PUBLIC_API_URL` to the deployed Flask API URL, e.g. `https://your-api.onrender.com`.
 3. Deploy and test signup, login, list CRUD, task CRUD and logout.
+
+### Production verification checklist
+- In Render, set `MONGODB_URI`, `MONGODB_DB`, `SESSION_SECRET`, `FRONTEND_ORIGINS`, and `BACKEND_BASE_URL`. Use a unique session secret with at least 32 characters; keep all credentials in the hosting provider's secret settings.
+- In MongoDB Atlas, confirm the cluster is running, use a least-privilege database user, and allow the Render service's outbound network access. Keep TLS verification enabled; never work around certificate or handshake failures by disabling TLS.
+- No document migration is required for existing owner-only lists. Required indexes are created lazily on the first authenticated API request, so the application database user must be allowed to create indexes.
+- Set `APP_ENV=production`, `COOKIE_SECURE=true`, and `SESSION_COOKIE_SAMESITE=None` when the Vercel and Render deployments are on separate sites. Use the exact HTTPS frontend origin in `FRONTEND_ORIGINS`; include each approved custom frontend origin explicitly.
+- Set `NEXT_PUBLIC_API_URL` to the HTTPS Render URL. Confirm the backend health endpoint returns `{"status":"ok","service":"donezo-api"}` before testing browser authentication.
+- If password recovery is enabled, configure SMTP credentials and verify delivery and reset-link expiry. If OAuth is enabled, configure secrets only in Render and register the exact Render callback URLs with each provider.
+- Verify signup, sign-in, refresh persistence, sign-out, list/task CRUD, a second user's isolation, and invitation acceptance with the invited email. Also confirm that a viewer cannot write tasks and that an owner can revoke member access.
+- The repository's browser E2E suite mocks the API; it does not prove live Atlas, SMTP, OAuth, or deployed cookie connectivity. Test those against staging before production traffic.
 
 **Cross-site cookie note:** The frontend and backend default hosting domains are different sites. The backend therefore uses `SameSite=None; Secure` in production and CORS with credentials. Some browsers or privacy settings may block third-party cookies. For the most reliable production setup, use custom subdomains under one registrable domain (for example `app.example.com` and `api.example.com`) and configure cookie SameSite appropriately.
 
@@ -96,7 +133,8 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 - Passwords are hashed using Werkzeug's scrypt-based password hashing; plaintext passwords are never stored.
 - Authentication uses a signed, HTTP-only, seven-day session cookie.
 - CORS allows only configured frontend origins and credentials; mutating requests with an untrusted browser origin are rejected.
-- Every list and item endpoint checks the authenticated user ID. Item queries are scoped by both owner and parent list.
+- List access is checked against the authenticated owner or member role. Editors can manage tasks, viewers are read-only, and only owners can rename/delete lists or manage sharing. Task queries remain scoped to the owning account and parent list.
+- Invitation tokens are cryptographically random, stored only as hashes, expire within seven days, and are accepted only by the matching account email.
 - User email has a unique database index; malformed IDs and invalid request data are rejected.
 - Secrets are environment variables and must not be committed.
 - HTTPS is provided by the deployment platforms.
@@ -109,4 +147,4 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 - Share the live HTTPS URL, repository URL, README and test credentials with the judges through the approved submission channel.
 
 ## Known limitations / hardening
-Password reset, email verification, OAuth and shared lists are not included. Authentication rate limiting still requires deployment-level configuration with shared storage or an edge service; an in-process limiter is not reliable across Gunicorn workers or Render instances. Cross-site cookie behavior should be tested in target browsers; custom same-site subdomains are recommended.
+Password-reset tokens are stored as hashes, expire after 30 minutes, and are consumed once. Reset emails use configurable SMTP. Google/GitHub OAuth only appears when each provider's complete credential pair is configured; state is checked on the callback and provider secrets remain server-side. Shared-list invitation delivery is manual: Donezo creates a link but does not send invitation emails. Authentication rate limiting still requires deployment-level configuration with shared storage or an edge service; an in-process limiter is not reliable across Gunicorn workers or Render instances. Cross-site cookie behavior should be tested in target browsers; custom same-site subdomains are recommended.

@@ -1,5 +1,7 @@
 Flask==3.1.0
 flask-cors==5.0.0
-pymongo[srv]==4.11.1
+pymongo==4.11.1
+dnspython==2.9.2
 python-dotenv==1.0.1
 gunicorn==23.0.0
+pytest==8.3.5

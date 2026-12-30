@@ -1,0 +1,46 @@
+name: Donezo CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install backend dependencies
+        run: python -m pip install -r backend/requirements.txt
+      - name: Run backend tests
+        working-directory: backend
+        env:
+          SESSION_SECRET: ci-test-secret-value-at-least-32-characters
+          MONGODB_URI: mongodb://localhost:27017/donezo-test
+          COOKIE_SECURE: "false"
+          SESSION_COOKIE_SAMESITE: Lax
+          FRONTEND_ORIGINS: http://localhost:3000
+        run: python -m pytest
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Run frontend unit tests
+        run: npm test
+      - name: Lint and type-check
+        run: npm run lint && npm run typecheck
+      - name: Build frontend
+        env:
+          NEXT_PUBLIC_API_URL: http://127.0.0.1:5001
+        run: npm run build
+      - name: Install Playwright browser
+        run: npx playwright install --with-deps chromium
+      - name: Run end-to-end tests
+        run: npm run test:e2e
