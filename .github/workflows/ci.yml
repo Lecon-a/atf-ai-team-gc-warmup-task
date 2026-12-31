@@ -38,7 +38,7 @@ jobs:
         run: npm run lint && npm run typecheck
       - name: Build frontend
         env:
-          NEXT_PUBLIC_API_URL: http://127.0.0.1:5001
+          API_URL: http://127.0.0.1:5001
         run: npm run build
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium

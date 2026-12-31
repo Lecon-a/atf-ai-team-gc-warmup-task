@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 describe("apiRequest", () => {
   beforeEach(() => {
     vi.resetModules();
-    vi.stubEnv("NEXT_PUBLIC_API_URL", "https://api.example.test/");
+    vi.stubEnv("API_URL", "https://api.example.test/");
   });
 
   afterEach(() => {
