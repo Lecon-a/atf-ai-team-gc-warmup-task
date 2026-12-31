@@ -153,3 +153,21 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 Password-reset tokens are stored as hashes, expire after 30 minutes, and are consumed once. Reset emails use configurable SMTP. Google/GitHub OAuth only appears when each provider's complete credential pair is configured; state is checked on the callback and provider secrets remain server-side. Shared-list invitation delivery is manual: Donezo creates a link but does not send invitation emails. Flask-Limiter applies endpoint-specific limits using Redis-backed shared storage in production. Invitation acceptance uses a MongoDB transaction; the Atlas deployment must support transactions (replica set or sharded cluster). Token pages remove tokens from the address bar after reading them and send `Referrer-Policy: no-referrer`. Cross-site cookie behavior should be tested in target browsers; browser privacy settings may block third-party cookies.
 
 
+Hello ATF Team,
+
+Our Donezo application is now deployed and accessible for evaluation.
+
+Application URL: *https://atf-ai-team-gc-warmup-task-donezo-f.vercel.app/*
+
+We have created a dedicated disposable test account for your evaluation.
+
+Login email: *gamechangers@atf-ai.com*
+
+Password: 12345678
+
+The account contains a task list with both completed and open tasks for testing.
+
+Please let us know if you encounter any access issues.
+
+Best regards,  
+Game Changers
