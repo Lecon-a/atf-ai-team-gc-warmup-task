@@ -27,7 +27,7 @@ export default defineConfig({
     timeout: 120_000,
     env: {
       ...process.env,
-      API_URL: "http://localhost:5001",
+      NEXT_API_URL: "http://localhost:5001",
     },
   },
 });

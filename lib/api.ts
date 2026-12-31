@@ -1,5 +1,5 @@
 const API_BASE = (
-  process.env.API_URL ||
+  process.env.NEXT_API_URL ||
   (process.env.NODE_ENV === "development" ? "http://localhost:5001" : "")
 ).replace(/\/$/, "");
 
@@ -12,7 +12,7 @@ export class ApiError extends Error {
 
 export function apiUrl(path: string) {
   if (!API_BASE) {
-    throw new Error("API_URL is not configured.");
+    throw new Error("NEXT_API_URL is not configured.");
   }
   return `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
 }

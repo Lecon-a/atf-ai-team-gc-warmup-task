@@ -57,7 +57,7 @@ npm install
 npm run dev
 ```
 
-Set `API_URL=http://localhost:5001` in `.env.local`, then open `http://localhost:3000`.
+Set `NEXT_API_URL=http://localhost:5001` in `.env.local`, then open `http://localhost:3000`.
 
 ## API endpoints
 | Method | Endpoint | Purpose |
@@ -114,7 +114,7 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 
 ### Frontend on Vercel
 1. Import the repository into Vercel.
-2. Set `API_URL` to the deployed Flask API URL, e.g. `https://your-api.onrender.com`.
+2. Set `NEXT_API_URL` to the deployed Flask API URL, e.g. `https://your-api.onrender.com`.
 3. Deploy and test signup, login, list CRUD, task CRUD and logout.
 
 ### Production verification checklist
@@ -123,7 +123,7 @@ Run frontend checks with `npm run lint`, `npm run typecheck`, and `npm run build
 - In MongoDB Atlas, confirm the cluster is running, use a least-privilege database user, and allow the Render service's outbound network access. Keep TLS verification enabled; never work around certificate or handshake failures by disabling TLS.
 - No document migration is required for existing owner-only lists. Required indexes are created lazily on the first authenticated API request, so the application database user must be allowed to create indexes.
 - Set `APP_ENV=production`, `COOKIE_SECURE=true`, and `SESSION_COOKIE_SAMESITE=None`. Use the exact HTTPS frontend origin in `FRONTEND_ORIGINS`; include each approved custom frontend origin explicitly. The backend enforces TLS for MongoDB connections in production and rejects insecure origins/settings.
-- Set `API_URL` to the HTTPS Render URL. Confirm the backend health endpoint returns `{"status":"ok","service":"donezo-api"}` before testing browser authentication.
+- Set `NEXT_API_URL` to the HTTPS Render URL. Confirm the backend health endpoint returns `{"status":"ok","service":"donezo-api"}` before testing browser authentication.
 - If password recovery is enabled, configure SMTP credentials and verify delivery and reset-link expiry. If OAuth is enabled, configure secrets only in Render and register the exact Render callback URLs with each provider.
 - Verify signup, sign-in, refresh persistence, sign-out, list/task CRUD, a second user's isolation, and invitation acceptance with the invited email. Also confirm that a viewer cannot write tasks and that an owner can revoke member access.
 - The repository's browser E2E suite mocks the API; it does not prove live Atlas, SMTP, OAuth, or deployed cookie connectivity. Test those against staging before production traffic.
