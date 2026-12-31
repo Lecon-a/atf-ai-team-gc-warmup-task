@@ -84,6 +84,9 @@ export default function TodoApp() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [readError, setReadError] = useState<"lists" | "items" | null>(null);
+  const [listLoadAttempt, setListLoadAttempt] = useState(0);
+  const [itemLoadAttempt, setItemLoadAttempt] = useState(0);
   const router = useRouter();
   const current = lists.find((list) => list.id === active);
   const isOwner = current?.role === "owner";
@@ -92,6 +95,7 @@ export default function TodoApp() {
     () => (itemsListId === active ? items : []),
     [active, items, itemsListId],
   );
+  const itemsLoading = Boolean(active) && itemsListId !== active && readError !== "items";
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -118,6 +122,8 @@ export default function TodoApp() {
       .then((data) => {
         if (!cancelled) {
           setLists(data.lists);
+          setReadError(null);
+          setError("");
           setActive((previous) =>
             data.lists.some((list) => list.id === previous)
               ? previous
@@ -128,6 +134,7 @@ export default function TodoApp() {
       .catch((loadError: unknown) => {
         if (!cancelled) {
           setError(loadError instanceof Error ? loadError.message : "Unable to load lists.");
+          setReadError("lists");
         }
       })
       .finally(() => {
@@ -138,7 +145,7 @@ export default function TodoApp() {
     return () => {
       cancelled = true;
     };
-  }, [request]);
+  }, [listLoadAttempt, request]);
 
   useEffect(() => {
     let cancelled = false;
@@ -148,18 +155,21 @@ export default function TodoApp() {
           if (!cancelled) {
             setItems(data.items);
             setItemsListId(active);
+            setReadError(null);
+            setError("");
           }
         })
         .catch((loadError: unknown) => {
           if (!cancelled) {
             setError(loadError instanceof Error ? loadError.message : "Unable to load tasks.");
+            setReadError("items");
           }
         });
     }
     return () => {
       cancelled = true;
     };
-  }, [active, request]);
+  }, [active, itemLoadAttempt, request]);
 
   useEffect(() => {
     let cancelled = false;
@@ -223,6 +233,7 @@ export default function TodoApp() {
 
   async function act(action: () => Promise<void>) {
     setError("");
+    setReadError(null);
     setBusy(true);
     try {
       await action();
@@ -231,6 +242,17 @@ export default function TodoApp() {
     } finally {
       setBusy(false);
     }
+  }
+
+  function retryRead() {
+    setError("");
+    if (readError === "lists") {
+      setLoading(true);
+      setListLoadAttempt((attempt) => attempt + 1);
+    } else if (readError === "items") {
+      setItemLoadAttempt((attempt) => attempt + 1);
+    }
+    setReadError(null);
   }
 
   function refreshItems(nextItems: Item[]) {
@@ -555,7 +577,7 @@ export default function TodoApp() {
               </button>
             ))}
           </div>
-          {!lists.length && !loading && (
+          {!lists.length && !loading && readError !== "lists" && (
             <p className="py-5 text-center text-sm text-slate-400">Your lists will appear here.</p>
           )}
         </aside>
@@ -838,9 +860,18 @@ export default function TodoApp() {
           )}
 
           {error && (
-            <p role="alert" className="mt-5 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">
+            <div role="alert" className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-red-50 px-4 py-3 text-sm text-red-700">
               {error}
-            </p>
+              {readError && (
+                <button
+                  type="button"
+                  onClick={retryRead}
+                  className="rounded-md border border-red-200 px-3 py-1.5 font-semibold hover:bg-red-100"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           )}
 
           {current && canEditTasks && (
@@ -932,6 +963,10 @@ export default function TodoApp() {
             <p role="status" aria-live="polite" className="py-16 text-center text-slate-400">
               Loading your workspace…
             </p>
+          ) : readError === "lists" ? (
+            <p role="status" className="py-16 text-center text-slate-500">
+              Your workspace could not be loaded. Use Retry to try again.
+            </p>
           ) : !current ? (
             <div className="py-20 text-center">
               <div className="text-4xl">✦</div>
@@ -940,6 +975,14 @@ export default function TodoApp() {
                 Create your first list to organise your tasks.
               </p>
             </div>
+          ) : itemsLoading ? (
+            <p role="status" aria-live="polite" className="py-16 text-center text-slate-400">
+              Loading tasks…
+            </p>
+          ) : readError === "items" ? (
+            <p role="status" className="py-16 text-center text-slate-500">
+              Tasks could not be loaded. Use Retry to try again.
+            </p>
           ) : visibleItems.length === 0 ? (
             <div className="py-16 text-center">
               <div className="text-4xl">{filter === "done" ? "✓" : "✧"}</div>

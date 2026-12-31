@@ -33,6 +33,7 @@ export default function InvitationForm({ token }: { token: string }) {
   useEffect(() => {
     let cancelled = false;
     if (!token) return;
+    window.history.replaceState(window.history.state, "", window.location.pathname);
     void apiRequest<{ invitation: Invitation }>(
       `/api/invitations/${encodeURIComponent(token)}`,
     )

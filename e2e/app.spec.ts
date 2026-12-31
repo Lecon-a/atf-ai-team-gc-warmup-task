@@ -19,7 +19,7 @@ type PendingInvitation = {
   expiresAt: string;
 };
 
-async function installApiMock(page: Page) {
+async function installApiMock(page: Page, failFirstListLoad = false) {
   const lists: StoredList[] = [];
   const tasks = new Map<string, Task[]>();
   const invitations = new Map<string, PendingInvitation>();
@@ -27,6 +27,7 @@ async function installApiMock(page: Page) {
   const emailsByAccount = new Map<string, string>();
   let nextId = 1;
   let nextAccountId = 1;
+  let listFailuresRemaining = failFirstListLoad ? 2 : 0;
   const frontendOrigin = "http://localhost:3000";
   const corsHeaders = {
     "Access-Control-Allow-Origin": frontendOrigin,
@@ -136,6 +137,17 @@ async function installApiMock(page: Page) {
     }
 
     if (path === "/api/lists" && method === "GET") {
+      if (listFailuresRemaining > 0) {
+        listFailuresRemaining -= 1;
+        await respond(route, 503, {
+          success: false,
+          error: {
+            code: "DATABASE_UNAVAILABLE",
+            message: "We're having trouble connecting to our database. Please try again shortly.",
+          },
+        });
+        return;
+      }
       await respond(
         route,
         200,
@@ -599,6 +611,20 @@ test("registration, task/list management, refresh, logout, and anonymous isolati
   await secondAccount.close();
 });
 
+test("workspace can retry after a temporary database outage", async ({ page }) => {
+  await installApiMock(page, true);
+  await page.goto("/signup");
+  await page.getByLabel("Email address").fill("retry@example.com");
+  await page.getByLabel("Password").fill("password-for-e2e");
+  await page.getByRole("button", { name: "Create account" }).click();
+
+  await expect(
+    page.getByText("We're having trouble connecting to our database. Please try again shortly."),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Retry" }).click();
+  await expect(page.getByRole("textbox", { name: "New list name" })).toBeVisible();
+});
+
 test("list invitations are email-bound and viewer access stays read-only", async ({ page }) => {
   await installApiMock(page);
   await page.goto("/signup");
@@ -622,7 +648,7 @@ test("list invitations are email-bound and viewer access stays read-only", async
   await page.getByLabel("Email address").fill("viewer@example.com");
   await page.getByLabel("Password").fill("password-for-e2e");
   await page.getByRole("button", { name: "Create account" }).click();
-  await expect(page).toHaveURL(new RegExp("/accept-invitation\\?token="));
+  await expect(page).toHaveURL(/\/accept-invitation$/);
   await expect(page.getByText("Shared plans", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Accept invitation" }).click();
   await expect(page.getByRole("status").filter({ hasText: "Invitation accepted" })).toBeVisible();
@@ -635,4 +661,21 @@ test("list invitations are email-bound and viewer access stays read-only", async
   await expect(page.getByRole("checkbox", { name: "Mark Review proposal as done" })).toBeDisabled();
   await expect(page.getByRole("button", { name: "Edit Review proposal" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Delete Review proposal" })).toHaveCount(0);
+});
+
+test("token-bearing pages clear URL tokens and suppress referrers", async ({ page }) => {
+  const response = await page.goto("/reset-password?token=reset-e2e-secret");
+  expect(response?.headers()["referrer-policy"]).toBe("no-referrer");
+  await expect(page).toHaveURL(/\/reset-password$/);
+  await expect(page.getByRole("heading", { name: "Choose a new password" })).toBeVisible();
+});
+
+test("authentication rejects encoded external redirect targets", async ({ page }) => {
+  await installApiMock(page);
+  const unsafeDestination = encodeURIComponent("/\\outside.example");
+  await page.goto(`/signup?next=${unsafeDestination}`);
+  await page.getByLabel("Email address").fill("person@example.com");
+  await page.getByLabel("Password").fill("password-for-e2e");
+  await page.getByRole("button", { name: "Create account" }).click();
+  await expect(page).toHaveURL("http://localhost:3000/");
 });

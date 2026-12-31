@@ -64,4 +64,21 @@ describe("AuthForm", () => {
     expect(screen.getByRole("button", { name: "Continue with GitHub" })).toBeVisible();
     expect(screen.queryByRole("button", { name: /Continue with other/ })).not.toBeInTheDocument();
   });
+
+  it("clears token-bearing return targets from the URL and preserves them when switching forms", () => {
+    const destination = "/accept-invitation?token=invite-secret";
+    window.history.replaceState(
+      {},
+      "",
+      `/login?next=${encodeURIComponent(destination)}`,
+    );
+
+    render(<AuthForm mode="login" returnTo={destination} />);
+
+    expect(window.location.search).toBe("");
+    expect(screen.getByRole("link", { name: "Create an account" })).toHaveAttribute(
+      "href",
+      `/signup?next=${encodeURIComponent(destination)}`,
+    );
+  });
 });

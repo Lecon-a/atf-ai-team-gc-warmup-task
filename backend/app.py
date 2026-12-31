@@ -18,8 +18,16 @@ from bson.errors import InvalidId
 from dotenv import load_dotenv
 from flask import Flask, jsonify, redirect, request, session
 from flask_cors import CORS
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
 from pymongo import ASCENDING, DESCENDING, MongoClient, UpdateOne
-from pymongo.errors import ConfigurationError, DuplicateKeyError, PyMongoError
+from pymongo.errors import (
+    ConfigurationError,
+    ConnectionFailure,
+    DuplicateKeyError,
+    OperationFailure,
+    PyMongoError,
+)
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -32,8 +40,8 @@ def required_env(name):
     return value
 
 
-session_secret = required_env("SESSION_SECRET")
-if len(session_secret) < 32 or not session_secret.strip():
+session_secret = required_env("SESSION_SECRET").strip()
+if len(session_secret) < 32:
     raise RuntimeError("SESSION_SECRET must contain at least 32 non-whitespace characters.")
 
 app_environment = os.environ.get("APP_ENV", "development").lower()
@@ -41,16 +49,28 @@ if app_environment not in {"development", "production"}:
     raise RuntimeError("APP_ENV must be either 'development' or 'production'.")
 
 mongodb_uri = required_env("MONGODB_URI")
+rate_limit_storage_uri = os.environ.get("RATELIMIT_STORAGE_URI", "").strip()
+if app_environment == "production" and not rate_limit_storage_uri:
+    raise RuntimeError("RATELIMIT_STORAGE_URI must be configured in production.")
 backend_base_url = os.environ.get("BACKEND_BASE_URL", "http://localhost:5001").rstrip("/")
-parsed_backend_url = urlsplit(backend_base_url)
+try:
+    parsed_backend_url = urlsplit(backend_base_url)
+except ValueError:
+    raise RuntimeError("BACKEND_BASE_URL must be a valid HTTP(S) origin.") from None
 if (
     parsed_backend_url.scheme not in {"http", "https"}
-    or not parsed_backend_url.netloc
+    or not parsed_backend_url.hostname
+    or parsed_backend_url.username
+    or parsed_backend_url.password
     or parsed_backend_url.path
     or parsed_backend_url.query
     or parsed_backend_url.fragment
 ):
     raise RuntimeError("BACKEND_BASE_URL must be an HTTP(S) origin without a path.")
+try:
+    parsed_backend_url.port
+except ValueError:
+    raise RuntimeError("BACKEND_BASE_URL must contain a valid port.") from None
 
 smtp_host = os.environ.get("SMTP_HOST", "").strip()
 smtp_from = os.environ.get("SMTP_FROM", "").strip()
@@ -108,23 +128,56 @@ origins = [
 if not origins:
     raise RuntimeError("FRONTEND_ORIGINS must contain at least one allowed frontend origin.")
 for origin in origins:
-    parsed_origin = urlsplit(origin)
-    if parsed_origin.scheme not in {"http", "https"} or not parsed_origin.netloc or parsed_origin.path:
+    try:
+        parsed_origin = urlsplit(origin)
+        parsed_origin.port
+    except ValueError:
+        raise RuntimeError(
+            "FRONTEND_ORIGINS must contain valid comma-separated HTTP(S) origins."
+        ) from None
+    if (
+        parsed_origin.scheme not in {"http", "https"}
+        or not parsed_origin.hostname
+        or parsed_origin.username
+        or parsed_origin.password
+        or parsed_origin.path
+        or parsed_origin.query
+        or parsed_origin.fragment
+    ):
         raise RuntimeError("FRONTEND_ORIGINS must contain comma-separated origins without paths.")
 if app_environment == "production":
     if "FRONTEND_ORIGINS" not in os.environ:
         raise RuntimeError("FRONTEND_ORIGINS must be configured in production.")
+    if "BACKEND_BASE_URL" not in os.environ:
+        raise RuntimeError("BACKEND_BASE_URL must be configured in production.")
     if not cookie_secure:
         raise RuntimeError("COOKIE_SECURE must be true in production.")
+    if cookie_samesite != "None":
+        raise RuntimeError("SESSION_COOKIE_SAMESITE must be None for production browser sessions.")
     if any(not origin.startswith("https://") for origin in origins):
         raise RuntimeError("Production FRONTEND_ORIGINS must use HTTPS.")
-    if oauth_clients and parsed_backend_url.scheme != "https":
-        raise RuntimeError("BACKEND_BASE_URL must use HTTPS when OAuth providers are enabled in production.")
+    if parsed_backend_url.scheme != "https":
+        raise RuntimeError("BACKEND_BASE_URL must use HTTPS in production.")
 
+mongo_options = {
+    "serverSelectionTimeoutMS": 5000,
+    "connectTimeoutMS": 5000,
+    "socketTimeoutMS": 10000,
+    "waitQueueTimeoutMS": 5000,
+    "maxPoolSize": 50,
+    "retryReads": True,
+    "retryWrites": True,
+    "tlsAllowInvalidCertificates": False,
+    "tlsAllowInvalidHostnames": False,
+}
+if app_environment == "production":
+    mongo_options["tls"] = True
 try:
-    mongo = MongoClient(mongodb_uri, serverSelectionTimeoutMS=5001)
+    mongo = MongoClient(mongodb_uri, **mongo_options)
 except ConfigurationError:
-    raise RuntimeError("MONGODB_URI is invalid. Use the connection string provided by MongoDB Atlas.") from None
+    raise RuntimeError(
+        "MongoDB URI parsing or initial SRV DNS discovery failed. Verify the URI syntax and Atlas DNS/network settings."
+    ) from None
 
 db = mongo[os.environ.get("MONGODB_DB", "donezo")]
 users, lists, items, invitations = db.users, db.lists, db.items, db.invitations
@@ -137,10 +190,25 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SECURE=cookie_secure,
     SESSION_COOKIE_SAMESITE=cookie_samesite,
-    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=24),
+    SESSION_REFRESH_EACH_REQUEST=False,
     MAX_CONTENT_LENGTH=1 * 1024 * 1024,
 )
 CORS(app, resources={r"/api/*": {"origins": origins}}, supports_credentials=True)
+limiter = Limiter(
+    key_func=get_remote_address,
+    app=app,
+    storage_uri=rate_limit_storage_uri or "memory://",
+    strategy="fixed-window",
+    headers_enabled=True,
+    swallow_errors=False,
+    in_memory_fallback_enabled=False,
+)
+
+
+@app.errorhandler(429)
+def too_many_requests(_error):
+    return json_error("Too many requests. Please wait and try again.", 429)
 
 
 def ensure_database_indexes():
@@ -165,6 +233,13 @@ def ensure_database_indexes():
 
 def json_error(message, status):
     return jsonify({"error": message}), status
+
+
+def database_error_response(code, message, status):
+    return (
+        jsonify({"success": False, "error": {"code": code, "message": message}}),
+        status,
+    )
 
 
 def request_object():
@@ -388,11 +463,27 @@ def protect_mutating_requests():
     if request.method not in {"POST", "PATCH", "PUT", "DELETE"}:
         return None
     origin = request.headers.get("Origin")
-    if origin and origin not in origins:
-        return json_error("Request origin is not allowed.", 403)
-    if not origin and request.headers.get("Sec-Fetch-Site") == "cross-site":
-        return json_error("Request origin is not allowed.", 403)
-    return None
+    if origin:
+        if origin not in origins:
+            return json_error("Request origin is not allowed.", 403)
+        return None
+    referer = request.headers.get("Referer")
+    if referer:
+        try:
+            parsed_referer = urlsplit(referer)
+        except ValueError:
+            return json_error("Request origin is not allowed.", 403)
+        referer_origin = (
+            f"{parsed_referer.scheme}://{parsed_referer.netloc}"
+            if parsed_referer.scheme in {"http", "https"}
+            and parsed_referer.netloc
+            and not parsed_referer.username
+            and not parsed_referer.password
+            else ""
+        )
+        if referer_origin in origins:
+            return None
+    return json_error("A trusted request origin is required.", 403)
 
 
 def list_role(doc, user_id):
@@ -464,6 +555,7 @@ def health():
 
 
 @app.post("/api/auth/signup")
+@limiter.limit("5 per hour")
 def signup():
     data = request_object()
     if data is None:
@@ -490,7 +582,9 @@ def signup():
             }
         )
     except DuplicateKeyError:
-        return json_error("An account with this email already exists.", 409)
+        return database_error_response(
+            "DATABASE_CONFLICT", "This request conflicts with existing data.", 409
+        )
     session.clear()
     session.permanent = True
     session["user_id"] = str(result.inserted_id)
@@ -499,6 +593,7 @@ def signup():
 
 
 @app.post("/api/auth/login")
+@limiter.limit("10 per minute; 50 per hour")
 def login():
     data = request_object()
     if data is None:
@@ -526,8 +621,23 @@ def login():
 
 
 @app.post("/api/auth/logout")
+@limiter.limit("30 per minute")
 def logout():
+    uid = current_user_id()
+    auth_version = session.get("auth_version", 0)
     session.clear()
+    if uid:
+        query = {"_id": uid}
+        if type(auth_version) is int and auth_version > 0:
+            query["auth_version"] = auth_version
+        else:
+            query["$or"] = [
+                {"auth_version": 0},
+                {"auth_version": {"$exists": False}},
+            ]
+        result = users.update_one(query, {"$inc": {"auth_version": 1}})
+        if result.matched_count != 1:
+            return json_error("Please sign in to continue.", 401)
     return jsonify({"message": "Signed out successfully."})
 
 
@@ -537,6 +647,7 @@ def auth_providers():
 
 
 @app.get("/api/auth/oauth/<provider>")
+@limiter.limit("10 per minute")
 def oauth_start(provider):
     config = oauth_clients.get(provider)
     if not config:
@@ -566,6 +677,7 @@ def oauth_start(provider):
 
 
 @app.get("/api/auth/oauth/<provider>/callback")
+@limiter.limit("30 per minute")
 def oauth_callback(provider):
     expected_state = session.pop("oauth_state", None)
     expected_provider = session.pop("oauth_provider", None)
@@ -595,6 +707,7 @@ def oauth_callback(provider):
 
 
 @app.post("/api/auth/forgot-password")
+@limiter.limit("5 per hour")
 def forgot_password():
     data = request_object()
     if data is None or not isinstance(data.get("email"), str):
@@ -628,6 +741,7 @@ def forgot_password():
 
 
 @app.post("/api/auth/reset-password")
+@limiter.limit("10 per hour")
 def reset_password():
     data = request_object()
     if data is None:
@@ -1093,6 +1207,7 @@ def get_invitation(token):
 
 @app.post("/api/invitations/accept")
 @login_required
+@limiter.limit("10 per minute")
 def accept_invitation():
     data = request_object()
     token = data.get("token") if data else None
@@ -1100,39 +1215,63 @@ def accept_invitation():
         return json_error("Invitation not found or expired.", 404)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = datetime.now(timezone.utc)
-    invitation = invitations.find_one(
-        {"token_hash": token_hash, "expires_at": {"$gt": now}}
-    )
-    if not invitation:
-        return json_error("Invitation not found or expired.", 404)
     uid = current_user_id()
     user = users.find_one({"_id": uid}, {"email": 1})
-    if not user or user.get("email") != invitation["email"]:
-        return json_error("Sign in with the email address this invitation was sent to.", 403)
-    parent = lists.find_one({"_id": invitation["list_id"]})
-    if not parent:
-        return json_error("The shared list no longer exists.", 410)
-    if parent["user_id"] == uid or list_role(parent, uid):
-        return json_error("This account already has access to the list.", 409)
-    result = lists.update_one(
-        {
-            "_id": parent["_id"],
-            "user_id": {"$ne": uid},
-            "members.user_id": {"$ne": uid},
-        },
-        {
-            "$addToSet": {
-                "members": {
-                    "user_id": uid,
-                    "role": invitation["role"],
-                    "joined_at": now,
-                }
-            }
-        },
-    )
-    if result.matched_count != 1:
-        return json_error("This account already has access to the list.", 409)
-    invitations.delete_one({"_id": invitation["_id"], "token_hash": token_hash})
+    if not user:
+        return json_error("Please sign in to continue.", 401)
+    try:
+        with mongo.start_session() as mongo_session:
+            with mongo_session.start_transaction():
+                invitation = invitations.find_one(
+                    {"token_hash": token_hash, "expires_at": {"$gt": now}},
+                    session=mongo_session,
+                )
+                if not invitation:
+                    return json_error("Invitation not found or expired.", 404)
+                if user.get("email") != invitation["email"]:
+                    return json_error(
+                        "Sign in with the email address this invitation was sent to.", 403
+                    )
+                parent = lists.find_one(
+                    {"_id": invitation["list_id"]}, session=mongo_session
+                )
+                if not parent:
+                    return json_error("The shared list no longer exists.", 410)
+                if parent["user_id"] == uid or list_role(parent, uid):
+                    return json_error("This account already has access to the list.", 409)
+                result = lists.update_one(
+                    {
+                        "_id": parent["_id"],
+                        "user_id": {"$ne": uid},
+                        "members.user_id": {"$ne": uid},
+                    },
+                    {
+                        "$addToSet": {
+                            "members": {
+                                "user_id": uid,
+                                "role": invitation["role"],
+                                "joined_at": now,
+                            }
+                        }
+                    },
+                    session=mongo_session,
+                )
+                if result.matched_count != 1:
+                    return json_error("This account already has access to the list.", 409)
+                consumed = invitations.delete_one(
+                    {
+                        "_id": invitation["_id"],
+                        "token_hash": token_hash,
+                        "expires_at": {"$gt": now},
+                    },
+                    session=mongo_session,
+                )
+                if consumed.deleted_count != 1:
+                    raise RuntimeError("Invitation was concurrently consumed")
+    except RuntimeError as error:
+        if str(error) == "Invitation was concurrently consumed":
+            return json_error("Invitation not found or expired.", 404)
+        raise
     parent.setdefault("members", []).append(
         {"user_id": uid, "role": invitation["role"], "joined_at": now}
     )
@@ -1154,14 +1293,85 @@ def method_not_allowed(_error):
     return json_error("The request method is not allowed.", 405)
 
 
+def log_database_error(error, category):
+    error_code = getattr(error, "code", None)
+    message = str(error).lower()
+    if "certificate verify failed" in message or "certificateverifyfailed" in message:
+        detail = "tls_certificate_verification"
+    elif "hostname" in message and "match" in message:
+        detail = "tls_hostname_verification"
+    elif ("ssl" in message or "tls" in message) and (
+        "timed out" in message or "timeout" in message
+    ):
+        detail = "tls_handshake_timeout"
+    elif "ssl" in message or "tls" in message:
+        detail = "tls_negotiation"
+    elif any(marker in message for marker in ("nameserver", "dns", "srv", "name resolution")):
+        detail = "dns_srv_resolution"
+    elif "timed out" in message or "timeout" in message:
+        detail = "connection_timeout"
+    else:
+        detail = "unclassified"
+    app.logger.error(
+        "MongoDB request failed: category=%s endpoint=%s method=%s type=%s code=%s detail=%s",
+        category,
+        request.endpoint or "unknown",
+        request.method,
+        type(error).__name__,
+        error_code if type(error_code) is int else "none",
+        detail,
+    )
+
+
+@app.errorhandler(DuplicateKeyError)
+def duplicate_database_record(error):
+    log_database_error(error, "duplicate_record")
+    return database_error_response(
+        "DATABASE_CONFLICT", "This request conflicts with existing data.", 409
+    )
+
+
+@app.errorhandler(ConnectionFailure)
+def database_connection_unavailable(error):
+    log_database_error(error, "connection_unavailable")
+    return database_error_response(
+        "DATABASE_UNAVAILABLE",
+        "We're having trouble connecting to our database. Please try again shortly.",
+        503,
+    )
+
+
+@app.errorhandler(OperationFailure)
+def database_operation_failed(error):
+    if error.code in {13, 18}:
+        log_database_error(error, "authentication_or_authorization_failure")
+        return database_error_response(
+            "DATABASE_UNAVAILABLE",
+            "We're having trouble connecting to our database. Please try again shortly.",
+            503,
+        )
+    log_database_error(error, "operation_failure")
+    return database_error_response(
+        "DATABASE_OPERATION_FAILED",
+        "The request could not be completed. Please try again.",
+        500,
+    )
+
+
 @app.errorhandler(PyMongoError)
-def database_unavailable(error):
-    app.logger.error("MongoDB request failed (%s)", type(error).__name__, exc_info=True)
-    return json_error("The database is temporarily unavailable. Please try again.", 503)
+def database_operation_error(error):
+    log_database_error(error, "driver_failure")
+    return database_error_response(
+        "DATABASE_OPERATION_FAILED",
+        "The request could not be completed. Please try again.",
+        500,
+    )
 
 
 @app.errorhandler(500)
-def internal_error(_error):
+def internal_error(error):
+    cause = getattr(error, "original_exception", None)
+    app.logger.error("Unhandled request failed (%s)", type(cause or error).__name__)
     return json_error("An unexpected server error occurred.", 500)
 
 
@@ -1169,5 +1379,5 @@ if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
         port=int(os.environ.get("PORT", 5001)),
-        debug=os.environ.get("FLASK_DEBUG") == "1",
+        debug=app_environment == "development" and os.environ.get("FLASK_DEBUG") == "1",
     )

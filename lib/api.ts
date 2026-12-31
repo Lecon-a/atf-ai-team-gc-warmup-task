@@ -4,7 +4,7 @@ const API_BASE = (
 ).replace(/\/$/, "");
 
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
     this.name = "ApiError";
   }
@@ -37,11 +37,21 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
+    const errorBody =
+      typeof body === "object" && body !== null && "error" in body ? body.error : null;
+    const structuredError =
+      typeof errorBody === "object" && errorBody !== null ? errorBody : null;
     const message =
-      typeof body === "object" && body !== null && "error" in body && typeof body.error === "string"
-        ? body.error
+      typeof errorBody === "string"
+        ? errorBody
+        : structuredError && "message" in structuredError && typeof structuredError.message === "string"
+          ? structuredError.message
         : "The request could not be completed.";
-    throw new ApiError(message, response.status);
+    const code =
+      structuredError && "code" in structuredError && typeof structuredError.code === "string"
+        ? structuredError.code
+        : undefined;
+    throw new ApiError(message, response.status, code);
   }
   return body as T;
 }

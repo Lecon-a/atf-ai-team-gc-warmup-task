@@ -1,11 +1,14 @@
 import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from bson import ObjectId
-from pymongo.errors import DuplicateKeyError, ServerSelectionTimeoutError
+from pymongo.errors import DuplicateKeyError, OperationFailure, ServerSelectionTimeoutError
 from werkzeug.security import check_password_hash
 
 os.environ.setdefault("SESSION_SECRET", "unit-test-secret-value-at-least-32-characters")
@@ -20,7 +23,9 @@ import app as backend
 class BackendApiTests(unittest.TestCase):
     def setUp(self):
         backend.app.config.update(TESTING=True)
+        backend.limiter.reset()
         self.client = backend.app.test_client()
+        self.client.environ_base["HTTP_ORIGIN"] = "http://localhost:3000"
         self.previous_indexes_ready = backend._database_indexes_ready
         backend._database_indexes_ready = True
         self.addCleanup(self.restore_index_state)
@@ -56,32 +61,264 @@ class BackendApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_logout_clears_session_without_database(self):
-        self.authenticate()
+    def test_mutations_require_a_trusted_origin_or_referer(self):
+        no_origin_client = backend.app.test_client()
+        response = no_origin_client.post("/api/auth/logout")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json["error"], "A trusted request origin is required.")
+
+        referer_client = backend.app.test_client()
+        response = referer_client.post(
+            "/api/auth/logout",
+            headers={"Referer": "http://localhost:3000/settings"},
+        )
+        self.assertEqual(response.status_code, 200)
+
+    def test_invalid_origin_is_rejected_even_with_trusted_referer(self):
+        response = self.client.post(
+            "/api/auth/logout",
+            headers={
+                "Origin": "https://untrusted.example",
+                "Referer": "http://localhost:3000/settings",
+            },
+        )
+        self.assertEqual(response.status_code, 403)
+
+    def test_login_rate_limit_returns_safe_429_across_requests(self):
+        with patch.object(backend.users, "find_one", return_value=None):
+            responses = [
+                self.client.post(
+                    "/api/auth/login",
+                    json={"email": "missing@example.com", "password": "wrong-password"},
+                )
+                for _ in range(11)
+            ]
+        self.assertTrue(all(response.status_code == 401 for response in responses[:10]))
+        self.assertEqual(responses[10].status_code, 429)
+        self.assertEqual(
+            responses[10].json,
+            {"error": "Too many requests. Please wait and try again."},
+        )
+
+    def test_cors_allows_credentials_only_for_configured_origins(self):
         response = self.client.post(
             "/api/auth/logout",
             headers={"Origin": "http://localhost:3000"},
         )
         self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.headers.get("Access-Control-Allow-Origin"),
+            "http://localhost:3000",
+        )
+        self.assertEqual(response.headers.get("Access-Control-Allow-Credentials"), "true")
+
+    def test_production_environment_requires_secure_origin_and_cookie_settings(self):
+        backend_dir = Path(__file__).resolve().parents[1]
+        safe_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": str(backend_dir),
+            "PYTHON_DOTENV_DISABLED": "1",
+            "SESSION_SECRET": "production-test-secret-value-at-least-32-chars",
+            "MONGODB_URI": "mongodb://localhost:27017/donezo-config-test",
+            "RATELIMIT_STORAGE_URI": "redis://localhost:6379/0",
+            "APP_ENV": "production",
+            "FRONTEND_ORIGINS": "https://app.example.test",
+            "BACKEND_BASE_URL": "https://api.example.test",
+            "COOKIE_SECURE": "true",
+            "SESSION_COOKIE_SAMESITE": "None",
+        }
+
+        def import_with(overrides):
+            environment = {**safe_env, **overrides}
+            return subprocess.run(
+                [sys.executable, "-c", "import app"],
+                cwd=backend_dir,
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+
+        valid_config = import_with({})
+        self.assertEqual(valid_config.returncode, 0, valid_config.stderr)
+        insecure_cookie = import_with({"SESSION_COOKIE_SAMESITE": "Lax"})
+        self.assertNotEqual(insecure_cookie.returncode, 0)
+        self.assertIn("SESSION_COOKIE_SAMESITE", insecure_cookie.stderr)
+        missing_api_origin = import_with({"BACKEND_BASE_URL": ""})
+        self.assertNotEqual(missing_api_origin.returncode, 0)
+        self.assertIn("BACKEND_BASE_URL", missing_api_origin.stderr)
+        missing_rate_limit_storage = import_with({"RATELIMIT_STORAGE_URI": ""})
+        self.assertNotEqual(missing_rate_limit_storage.returncode, 0)
+        self.assertIn("RATELIMIT_STORAGE_URI", missing_rate_limit_storage.stderr)
+        for result in (insecure_cookie, missing_api_origin, missing_rate_limit_storage):
+            self.assertNotIn(safe_env["SESSION_SECRET"], result.stderr)
+            self.assertNotIn(safe_env["MONGODB_URI"], result.stderr)
+
+    def test_logout_clears_cookie_and_revokes_legacy_auth_version(self):
+        user_id = ObjectId()
+        self.authenticate(user_id)
+        with patch.object(
+            backend.users,
+            "update_one",
+            return_value=SimpleNamespace(matched_count=1),
+        ) as update_user:
+            response = self.client.post("/api/auth/logout")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            update_user.call_args.args[0],
+            {
+                "_id": user_id,
+                "$or": [
+                    {"auth_version": 0},
+                    {"auth_version": {"$exists": False}},
+                ],
+            },
+        )
+        self.assertEqual(update_user.call_args.args[1], {"$inc": {"auth_version": 1}})
         with self.client.session_transaction() as flask_session:
             self.assertNotIn("user_id", flask_session)
+
+    def test_logout_without_session_does_not_require_database(self):
+        with patch.object(backend.users, "update_one") as update_user:
+            response = self.client.post("/api/auth/logout")
+        self.assertEqual(response.status_code, 200)
+        update_user.assert_not_called()
 
     def test_unavailable_database_returns_safe_service_error(self):
         unavailable_mongo = SimpleNamespace(
             admin=SimpleNamespace(
                 command=Mock(
-                    side_effect=ServerSelectionTimeoutError("private connection detail")
+                    side_effect=ServerSelectionTimeoutError(
+                        "TLS handshake timed out; private connection detail"
+                    )
                 )
             )
         )
-        with patch.object(backend, "mongo", unavailable_mongo):
+        with (
+            patch.object(backend, "mongo", unavailable_mongo),
+            self.assertLogs(backend.app.logger, level="ERROR") as logs,
+        ):
             response = self.client.get("/api/health")
         self.assertEqual(response.status_code, 503)
         self.assertEqual(
-            response.json["error"],
-            "The database is temporarily unavailable. Please try again.",
+            response.json,
+            {
+                "success": False,
+                "error": {
+                    "code": "DATABASE_UNAVAILABLE",
+                    "message": "We're having trouble connecting to our database. Please try again shortly.",
+                },
+            },
         )
         self.assertNotIn("private connection detail", response.get_data(as_text=True))
+        self.assertNotIn("private connection detail", "\n".join(logs.output))
+        self.assertIn("ServerSelectionTimeoutError", "\n".join(logs.output))
+        self.assertIn("category=connection_unavailable", "\n".join(logs.output))
+        self.assertIn("detail=tls_handshake_timeout", "\n".join(logs.output))
+
+    def test_health_check_recovers_after_temporary_connection_failure(self):
+        command = Mock(
+            side_effect=[ServerSelectionTimeoutError("timeout"), {"ok": 1}]
+        )
+        available_mongo = SimpleNamespace(admin=SimpleNamespace(command=command))
+        with patch.object(backend, "mongo", available_mongo):
+            failed = self.client.get("/api/health")
+            recovered = self.client.get("/api/health")
+        self.assertEqual(failed.status_code, 503)
+        self.assertEqual(recovered.status_code, 200)
+        self.assertEqual(recovered.json["status"], "ok")
+        self.assertEqual(command.call_count, 2)
+
+    def test_session_validation_returns_database_error_without_clearing_session(self):
+        user_id = ObjectId()
+        self.authenticate(user_id)
+        with patch.object(
+            backend.users,
+            "find_one",
+            side_effect=ServerSelectionTimeoutError("timeout"),
+        ):
+            response = self.client.get("/api/lists")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["error"]["code"], "DATABASE_UNAVAILABLE")
+        with self.client.session_transaction() as flask_session:
+            self.assertEqual(flask_session["user_id"], str(user_id))
+
+    def test_signup_database_failure_returns_structured_service_error(self):
+        with patch.object(
+            backend.users,
+            "insert_one",
+            side_effect=ServerSelectionTimeoutError("timeout"),
+        ):
+            response = self.client.post(
+                "/api/auth/signup",
+                json={"email": "person@example.com", "password": "test-password"},
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json["error"]["code"], "DATABASE_UNAVAILABLE")
+
+    def test_login_and_password_recovery_do_not_misreport_database_failures(self):
+        with patch.object(
+            backend.users,
+            "find_one",
+            side_effect=ServerSelectionTimeoutError("timeout"),
+        ):
+            login_response = self.client.post(
+                "/api/auth/login",
+                json={"email": "person@example.com", "password": "wrong-password"},
+            )
+        self.assertEqual(login_response.status_code, 503)
+        self.assertNotEqual(login_response.json["error"]["code"], "INVALID_CREDENTIALS")
+
+        with (
+            patch.object(backend, "smtp_enabled", True),
+            patch.object(
+                backend.users,
+                "find_one",
+                side_effect=ServerSelectionTimeoutError("timeout"),
+            ),
+        ):
+            recovery_response = self.client.post(
+                "/api/auth/forgot-password",
+                json={"email": "person@example.com"},
+            )
+        self.assertEqual(recovery_response.status_code, 503)
+        self.assertEqual(
+            recovery_response.json["error"]["code"], "DATABASE_UNAVAILABLE"
+        )
+
+    def test_database_auth_failure_is_503_and_other_operation_failure_is_500(self):
+        with patch.object(
+            backend,
+            "mongo",
+            SimpleNamespace(
+                admin=SimpleNamespace(
+                    command=Mock(
+                        side_effect=OperationFailure("authentication failed", code=18)
+                    )
+                )
+            ),
+        ):
+            auth_failure = self.client.get("/api/health")
+        self.assertEqual(auth_failure.status_code, 503)
+        self.assertEqual(auth_failure.json["error"]["code"], "DATABASE_UNAVAILABLE")
+
+        with patch.object(
+            backend,
+            "mongo",
+            SimpleNamespace(
+                admin=SimpleNamespace(
+                    command=Mock(
+                        side_effect=OperationFailure("invalid operation", code=2)
+                    )
+                )
+            ),
+        ):
+            operation_failure = self.client.get("/api/health")
+        self.assertEqual(operation_failure.status_code, 500)
+        self.assertEqual(
+            operation_failure.json["error"]["code"], "DATABASE_OPERATION_FAILED"
+        )
 
     def test_index_connection_failure_does_not_prevent_app_import(self):
         backend._database_indexes_ready = False
@@ -121,6 +358,52 @@ class BackendApiTests(unittest.TestCase):
         self.assertTrue(check_password_hash(stored_user["password_hash"], "test-password"))
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], str(user_id))
+            self.assertTrue(flask_session.permanent)
+
+    def test_session_cookie_flags_and_expiration(self):
+        user_id = ObjectId()
+        with (
+            patch.dict(
+                backend.app.config,
+                {
+                    "SESSION_COOKIE_HTTPONLY": True,
+                    "SESSION_COOKIE_SECURE": True,
+                    "SESSION_COOKIE_SAMESITE": "None",
+                },
+            ),
+            patch.object(
+                backend.users,
+                "insert_one",
+                return_value=SimpleNamespace(inserted_id=user_id),
+            ),
+        ):
+            response = self.client.post(
+                "/api/auth/signup",
+                json={"email": "cookie@example.com", "password": "test-password"},
+            )
+        cookie = response.headers["Set-Cookie"]
+        self.assertIn("HttpOnly", cookie)
+        self.assertIn("Secure", cookie)
+        self.assertIn("SameSite=None", cookie)
+        self.assertIn("Expires=", cookie)
+        self.assertEqual(backend.app.permanent_session_lifetime, backend.timedelta(hours=24))
+        self.assertFalse(backend.app.config["SESSION_REFRESH_EACH_REQUEST"])
+
+    def test_mongo_client_has_bounded_pool_and_timeouts(self):
+        pool = backend.mongo.options.pool_options
+        self.assertEqual(pool.max_pool_size, 50)
+        self.assertEqual(pool.wait_queue_timeout, 5)
+        self.assertEqual(pool.connect_timeout, 5)
+        self.assertEqual(pool.socket_timeout, 10)
+        self.assertTrue(backend.mongo.options.retry_reads)
+        self.assertTrue(backend.mongo.options.retry_writes)
+        self.assertFalse(pool.tls_allow_invalid_hostnames)
+        self.assertEqual(pool._ssl_context.verify_mode, backend.ssl.CERT_REQUIRED)
+        self.assertTrue(pool._ssl_context.check_hostname)
+
+    def test_limiter_has_no_in_memory_production_fallback(self):
+        self.assertFalse(backend.limiter._in_memory_fallback_enabled)
+        self.assertFalse(backend.limiter._swallow_errors)
 
     def test_duplicate_registration_returns_conflict(self):
         with patch.object(backend.users, "insert_one", side_effect=DuplicateKeyError("duplicate")):
@@ -129,6 +412,8 @@ class BackendApiTests(unittest.TestCase):
                 json={"email": "person@example.com", "password": "test-password"},
             )
         self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json["error"]["code"], "DATABASE_CONFLICT")
+        self.assertNotIn("exists", response.get_data(as_text=True).lower())
 
     def test_login_verifies_hash_and_sets_persistent_session(self):
         user_id = ObjectId()
@@ -137,6 +422,8 @@ class BackendApiTests(unittest.TestCase):
             "email": "person@example.com",
             "password_hash": backend.generate_password_hash("test-password"),
         }
+        with self.client.session_transaction() as flask_session:
+            flask_session["pre_authentication_value"] = "discard-me"
         with patch.object(backend.users, "find_one", return_value=user):
             response = self.client.post(
                 "/api/auth/login",
@@ -146,6 +433,7 @@ class BackendApiTests(unittest.TestCase):
         with self.client.session_transaction() as flask_session:
             self.assertEqual(flask_session["user_id"], str(user_id))
             self.assertTrue(flask_session.permanent)
+            self.assertNotIn("pre_authentication_value", flask_session)
 
     def test_login_rejects_incorrect_password(self):
         user = {
@@ -378,6 +666,8 @@ class BackendApiTests(unittest.TestCase):
             patch.object(backend.items, "insert_one") as insert_one,
             patch.object(backend.items, "find_one") as find_item,
             patch.object(backend.items, "bulk_write") as bulk_write,
+            patch.object(backend.items, "delete_one") as delete_item,
+            patch.object(backend.items, "delete_many") as delete_items,
         ):
             create_response = self.client.post(
                 f"/api/lists/{list_id}/items",
@@ -391,12 +681,26 @@ class BackendApiTests(unittest.TestCase):
                 f"/api/lists/{list_id}/items/order",
                 json={"itemIds": [str(item_id)]},
             )
-        for response in (create_response, update_response, reorder_response):
+            delete_response = self.client.delete(
+                f"/api/lists/{list_id}/items/{item_id}"
+            )
+            clear_response = self.client.delete(
+                f"/api/lists/{list_id}/items/completed"
+            )
+        for response in (
+            create_response,
+            update_response,
+            reorder_response,
+            delete_response,
+            clear_response,
+        ):
             self.assertEqual(response.status_code, 403)
             self.assertIn("cannot edit", response.json["error"])
         insert_one.assert_not_called()
         find_item.assert_not_called()
         bulk_write.assert_not_called()
+        delete_item.assert_not_called()
+        delete_items.assert_not_called()
 
     def test_shared_member_cannot_rename_or_delete_list(self):
         editor_id, owner_id = ObjectId(), ObjectId()
@@ -605,19 +909,124 @@ class BackendApiTests(unittest.TestCase):
                 "update_one",
                 return_value=SimpleNamespace(matched_count=1),
             ) as update_list,
-            patch.object(backend.invitations, "delete_one") as delete_invitation,
+            patch.object(
+                backend.invitations,
+                "delete_one",
+                return_value=SimpleNamespace(deleted_count=1),
+            ) as delete_invitation,
             patch.object(backend.items, "count_documents", return_value=0),
         ):
             response = self.client.post(
                 "/api/invitations/accept",
                 json={"token": token},
             )
+            reused_response = self.client.post(
+                "/api/invitations/accept",
+                json={"token": token},
+            )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json["list"]["role"], "editor")
+        self.assertEqual(reused_response.status_code, 404)
         member = update_list.call_args.args[1]["$addToSet"]["members"]
         self.assertEqual(member["user_id"], invitee_id)
         self.assertEqual(member["role"], "editor")
         delete_invitation.assert_called_once()
+        update_list.assert_called_once()
+
+    def test_invitation_membership_failure_aborts_before_token_consumption(self):
+        invitee_id, owner_id, list_id, invitation_id = (
+            ObjectId(), ObjectId(), ObjectId(), ObjectId()
+        )
+        token = "transaction-rollback-test-token"
+        invite = {
+            "_id": invitation_id,
+            "list_id": list_id,
+            "email": "invitee@example.com",
+            "role": "viewer",
+            "expires_at": backend.datetime.now(backend.timezone.utc)
+            + backend.timedelta(hours=1),
+        }
+        parent = {"_id": list_id, "user_id": owner_id, "name": "Shared", "members": []}
+        self.authenticate(invitee_id)
+        session = MagicMock()
+        with (
+            patch.object(backend.mongo, "start_session", return_value=session),
+            patch.object(
+                backend.users,
+                "find_one",
+                side_effect=lambda query, projection=None: (
+                    {"auth_version": 0}
+                    if projection == {"auth_version": 1}
+                    else {"email": "invitee@example.com"}
+                ),
+            ),
+            patch.object(backend.invitations, "find_one", return_value=invite),
+            patch.object(backend.lists, "find_one", return_value=parent),
+            patch.object(
+                backend.lists,
+                "update_one",
+                side_effect=[
+                    ServerSelectionTimeoutError("write failed"),
+                    SimpleNamespace(matched_count=1),
+                ],
+            ),
+            patch.object(
+                backend.invitations,
+                "delete_one",
+                return_value=SimpleNamespace(deleted_count=1),
+            ) as consume,
+            patch.object(backend.items, "count_documents", return_value=0),
+        ):
+            response = self.client.post(
+                "/api/invitations/accept", json={"token": token}
+            )
+            retried_response = self.client.post(
+                "/api/invitations/accept", json={"token": token}
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(retried_response.status_code, 200)
+        self.assertEqual(retried_response.json["list"]["role"], "viewer")
+        consume.assert_called_once()
+        transaction = session.__enter__.return_value.start_transaction.return_value
+        self.assertEqual(transaction.__exit__.call_count, 2)
+        self.assertIsNotNone(transaction.__exit__.call_args_list[0].args[0])
+
+    def test_concurrent_invitation_acceptance_does_not_consume_on_membership_conflict(self):
+        invitee_id, owner_id, list_id, invitation_id = (
+            ObjectId(), ObjectId(), ObjectId(), ObjectId()
+        )
+        invite = {
+            "_id": invitation_id,
+            "list_id": list_id,
+            "email": "invitee@example.com",
+            "role": "editor",
+            "expires_at": backend.datetime.now(backend.timezone.utc)
+            + backend.timedelta(hours=1),
+        }
+        parent = {"_id": list_id, "user_id": owner_id, "name": "Shared", "members": []}
+        self.authenticate(invitee_id)
+        session = MagicMock()
+        with (
+            patch.object(backend.mongo, "start_session", return_value=session),
+            patch.object(
+                backend.users,
+                "find_one",
+                side_effect=[{"auth_version": 0}, {"email": "invitee@example.com"}],
+            ),
+            patch.object(backend.invitations, "find_one", return_value=invite),
+            patch.object(backend.lists, "find_one", return_value=parent),
+            patch.object(
+                backend.lists,
+                "update_one",
+                return_value=SimpleNamespace(matched_count=0),
+            ),
+            patch.object(backend.invitations, "delete_one") as consume,
+        ):
+            response = self.client.post(
+                "/api/invitations/accept", json={"token": "concurrent-token"}
+            )
+        self.assertEqual(response.status_code, 409)
+        consume.assert_not_called()
 
     def test_invitation_acceptance_rejects_wrong_email_and_expired_token(self):
         user_id = ObjectId()

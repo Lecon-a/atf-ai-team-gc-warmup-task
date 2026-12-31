@@ -7,6 +7,25 @@ import { apiRequest, apiUrl } from "@/lib/api";
 
 type OAuthProvider = "google" | "github";
 
+function internalRedirectPath(value: string) {
+  try {
+    const decoded = decodeURIComponent(value);
+    if (
+      !value.startsWith("/") ||
+      decoded.startsWith("//") ||
+      decoded.includes("\\") ||
+      /[\u0000-\u001f]/.test(decoded)
+    ) {
+      return "/";
+    }
+    const target = new URL(value, "https://donezo.invalid");
+    if (target.origin !== "https://donezo.invalid") return "/";
+    return `${target.pathname}${target.search}${target.hash}`;
+  } catch {
+    return "/";
+  }
+}
+
 export default function AuthForm({
   mode,
   initialError = "",
@@ -24,8 +43,13 @@ export default function AuthForm({
   const [busy, setBusy] = useState(false);
   const router = useRouter();
   const signup = mode === "signup";
-  const destination =
-    returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : "/";
+  const destination = internalRedirectPath(returnTo);
+
+  useEffect(() => {
+    if (window.location.search) {
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+    }
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -194,7 +218,9 @@ export default function AuthForm({
             {signup ? "Already have an account?" : "New to Donezo?"}{" "}
             <Link
               className="font-semibold text-blue-700 hover:underline"
-              href={signup ? "/login" : "/signup"}
+              href={`${signup ? "/login" : "/signup"}${
+                destination === "/" ? "" : `?next=${encodeURIComponent(destination)}`
+              }`}
             >
               {signup ? "Sign in" : "Create an account"}
             </Link>

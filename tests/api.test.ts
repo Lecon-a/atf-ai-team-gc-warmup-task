@@ -48,4 +48,30 @@ describe("apiRequest", () => {
       status: 401,
     });
   });
+
+  it("exposes structured database outages as safe retryable API errors", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            success: false,
+            error: {
+              code: "DATABASE_UNAVAILABLE",
+              message: "We're having trouble connecting to our database. Please try again shortly.",
+            },
+          }),
+          { status: 503, headers: { "Content-Type": "application/json" } },
+        ),
+      ),
+    );
+    const { ApiError, apiRequest } = await import("@/lib/api");
+
+    await expect(apiRequest("/api/lists")).rejects.toMatchObject({
+      name: ApiError.name,
+      code: "DATABASE_UNAVAILABLE",
+      status: 503,
+      message: "We're having trouble connecting to our database. Please try again shortly.",
+    });
+  });
 });

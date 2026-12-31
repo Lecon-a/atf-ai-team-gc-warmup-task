@@ -1,6 +1,6 @@
 "use client";
 
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 
@@ -86,6 +86,12 @@ export function ResetPasswordForm({ token }: { token: string }) {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (token) {
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+    }
+  }, [token]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
